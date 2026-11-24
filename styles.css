@@ -735,6 +735,15 @@ body.dn-drag-active.dn-copy { cursor: copy; } /* Ctrl/Cmd held → drop leaves a
 .markdown-source-view.mod-cm6.is-readable-line-width .dn-bleed,
 .markdown-preview-view.is-readable-line-width .dn-bleed { max-width: none; }
 
+/* Minimal sizes each top-level block separately. Give the calendar wrapper the pane
+ * width with a small gutter on each side. Sibling paragraphs keep the theme's line width. */
+.cm-content > div:is(.md-calendar.is-full, :has(.md-calendar.is-full)),
+.markdown-preview-sizer > div:is(.md-calendar.is-full, :has(.md-calendar.is-full)) {
+  --line-width: calc(100% - 2 * var(--size-4-3, 12px));
+  --max-width: 100%;
+  --content-margin: auto;
+}
+
 /* Nothing may hang below a calendar that already ends where the pane does. The culprit is the
  * scrolling element itself: Obsidian gives it `padding: var(--file-margins)` — 32px all round —
  * and the bottom third of that is enough to put a scrollbar next to a block that already reaches
