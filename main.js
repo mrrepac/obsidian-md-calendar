@@ -1189,6 +1189,26 @@ function viewState(key) {
 /* ------------------------------------------------------------------ *
  * CalendarRenderer — one instance per rendered code block             *
  * ------------------------------------------------------------------ */
+// Multiple blocks can use the same ancestor. Live Preview and Reading view of the
+// same file, on the other hand, use separate containers that Obsidian reuses across files.
+const PANE_CLASS_OWNERS = { 'dn-bleed': new WeakMap(), 'dn-owns-pane': new WeakMap() };
+
+function setPaneClass(node, cls, renderer, on) {
+  const byNode = PANE_CLASS_OWNERS[cls];
+  let owners = byNode.get(node);
+  if (on) {
+    if (!owners) {
+      owners = new Set();
+      byNode.set(node, owners);
+      node.addClass(cls);
+    }
+    owners.add(renderer);
+  } else if (owners && owners.delete(renderer) && owners.size === 0) {
+    byNode.delete(node);
+    node.removeClass(cls);
+  }
+}
+
 class CalendarRenderer {
   constructor(plugin, el, ctx, child, source) {
     this.plugin = plugin;
@@ -1400,9 +1420,7 @@ class CalendarRenderer {
     if (this._placeCleanup) this._placeCleanup();
     if (this._paneObserver) { this._paneObserver.disconnect(); this._paneObserver = null; }
     this.plugin.allRenderers.delete(this);
-    // After the delete above, so a sibling calendar in this note is the only thing that can
-    // keep the note widened — a note that no longer renders one goes back to normal width.
-    this._clearBleed(true);
+    this._clearBleed();
     // Only drop the registry entry if it still points at us — a reprocess may have already
     // registered the replacement renderer under the same key.
     if (this.plugin.liveRenderers.get(this.stateKey()) === this) this.plugin.liveRenderers.delete(this.stateKey());
@@ -1600,7 +1618,11 @@ class CalendarRenderer {
     const on = this.plugin.fullBleedOn() && !this.parseError;
     this._clearBleed();
     this.el.toggleClass('is-full', on);
-    if (!on) { this.el.style.removeProperty('--dn-fill'); return; }
+    if (!on) {
+      if (this._paneObserver) { this._paneObserver.disconnect(); this._paneObserver = null; }
+      this.el.style.removeProperty('--dn-fill');
+      return;
+    }
     const pane = this.el.closest('.view-content');
     if (!pane) {
       // The first render runs while the block is still being assembled, before it is in the
@@ -1610,7 +1632,7 @@ class CalendarRenderer {
       return;
     }
     for (let n = this.el.parentElement; n && n !== pane; n = n.parentElement) {
-      n.addClass('dn-bleed');
+      setPaneClass(n, 'dn-bleed', this, true);
       this._bleedNodes.push(n);
     }
     // The pane resizes on window resize, a sidebar toggle, a split — recompute rather than
@@ -1622,21 +1644,12 @@ class CalendarRenderer {
     this._fillHeight(pane, 0);
   }
 
-  /* Drop the tags again. Another calendar in the SAME note may still want them, so leave them
-   * alone if one is live — otherwise closing one block would un-widen the other. */
-  _clearBleed(final) {
-    const nodes = this._bleedNodes || [];
-    this._bleedNodes = [];
-    if (final && this._sharesNoteWithLiveCalendar()) return;
-    for (const n of nodes) { n.removeClass('dn-bleed'); n.removeClass('dn-owns-pane'); }
-  }
-
-  _sharesNoteWithLiveCalendar() {
-    for (const other of this.plugin.allRenderers) {
-      if (other !== this && !other._destroyed && other.model && other.el && other.el.isConnected
-        && other.ctx.sourcePath === this.ctx.sourcePath) return true;
+  _clearBleed() {
+    for (const node of this._bleedNodes || []) {
+      setPaneClass(node, 'dn-bleed', this, false);
+      setPaneClass(node, 'dn-owns-pane', this, false);
     }
-    return false;
+    this._bleedNodes = [];
   }
 
   /* Fit the calendar in the space left below its starting position in the note.
@@ -1650,7 +1663,7 @@ class CalendarRenderer {
    * one that fits. The distance from the bottom of the block's own margin box to the inside
    * bottom of the scroller is visible in both directions and lands in one step. */
   _fillHeight(pane, tries) {
-    if (this._destroyed || !this.el.isConnected) return;
+    if (this._destroyed || !this.el.isConnected || !this._bleedNodes.length) return;
     // The scrolling box is .cm-scroller while editing and .markdown-preview-view when reading.
     const scroller = this.el.closest('.cm-scroller, .markdown-preview-view');
     const sr = scroller && scroller.getBoundingClientRect();
@@ -1664,7 +1677,7 @@ class CalendarRenderer {
    * "already there" test below stops it dead when the block refuses to shrink any further
    * (a month grid has six rows of minimum height and will not go below them). */
   _settleFill(scroller, pass) {
-    if (this._destroyed || !this.el.isConnected) return;
+    if (this._destroyed || !this.el.isConnected || !this._bleedNodes.includes(scroller)) return;
     const cs = getComputedStyle(scroller);
     const sr = scroller.getBoundingClientRect();
     // Inside bottom edge of the scroller: its box, less its border and its own bottom padding.
@@ -1676,7 +1689,7 @@ class CalendarRenderer {
     const delta = Math.round(inner - blockBottom);
     // Keep the scrollbar when the minimum grid height extends past the pane, or when
     // Obsidian cannot yet confirm that this is the last block in the note.
-    scroller.toggleClass('dn-owns-pane', delta >= -1 && this._nothingFollows());
+    setPaneClass(scroller, 'dn-owns-pane', this, delta >= -1 && this._nothingFollows());
     if (Math.abs(delta) <= 1) return;
     const next = Math.max(MIN_FILL, Math.round(rect.height + delta));
     if (next === Math.round(parseFloat(this.el.style.getPropertyValue('--dn-fill')) || 0)) return;

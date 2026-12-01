@@ -8,7 +8,7 @@ const moment = require('moment');
 moment.now = () => Date.UTC(2026, 8, 20, 12);
 
 const sandbox = {
-  module: { exports: {} }, window: {}, console, setTimeout: () => {},
+  module: { exports: {} }, window: { setInterval() {} }, console, setTimeout: () => {},
   getComputedStyle: (el) => el.style,
   require: (name) => name === 'obsidian'
     ? { moment, setIcon: () => {}, Plugin: class {}, PluginSettingTab: class {}, Modal: class {} } : {},
@@ -19,16 +19,109 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8') +
 const { normalizeCal, serializeCal, configuredHours, normalizeZoom, parseAddTitle, timeScrollOffset, parseTimeRange, timeInputValidator, expandInstances, CalendarRenderer } = sandbox.api;
 const defaults = { firstView: 'month', dayStart: 7, dayEnd: 22 };
 
+function paneFixture() {
+  const pane = {};
+  const plugin = { settings: defaults, fullBleedOn: () => true, allRenderers: new Set(), liveRenderers: new Map() };
+  function element(parentElement, height = 600) {
+    const classes = new Set();
+    const properties = new Map();
+    return {
+      parentElement, classes, isConnected: true, scrollTop: 0,
+      addClass: (name) => classes.add(name),
+      removeClass: (name) => classes.delete(name),
+      hasClass: (name) => classes.has(name),
+      toggleClass: (name, on) => on ? classes.add(name) : classes.delete(name),
+      getBoundingClientRect: () => ({ top: 0, bottom: height, height }),
+      style: {
+        setProperty: (name, value) => properties.set(name, value),
+        removeProperty: (name) => properties.delete(name),
+        getPropertyValue: (name) => properties.get(name) || '',
+      },
+    };
+  }
+  function calendar(scroller, { calId = 'test', last = true, height = 600 } = {}) {
+    const el = element(element(scroller), height);
+    el.closest = (selector) => selector === '.view-content' ? pane : scroller;
+    el.addEventListener = () => {};
+    const ctx = { sourcePath: 'Calendar.md', getSectionInfo: () => ({ text: last ? 'block' : 'block\nmore', lineEnd: 0 }) };
+    const renderer = new CalendarRenderer(plugin, el, ctx, { registerInterval() {} }, JSON.stringify({ calId }));
+    renderer._applyFullBleed();
+    return renderer;
+  }
+  return { plugin, scroller: () => element(pane), calendar };
+}
+
+test('switching files releases both the editor and reading containers for the same calendar', () => {
+  const f = paneFixture();
+  const editor = f.scroller();
+  const reading = f.scroller();
+  const livePreview = f.calendar(editor);
+  const readingView = f.calendar(reading);
+  assert.deepEqual([...editor.classes].sort(), ['dn-bleed', 'dn-owns-pane']);
+  livePreview.destroy();
+  assert.deepEqual([...editor.classes], []);
+  assert.deepEqual([...reading.classes].sort(), ['dn-bleed', 'dn-owns-pane']);
+  readingView.destroy();
+  assert.deepEqual([...reading.classes], []);
+});
+
+test('two calendar blocks keep shared width and release only their own pane styles', () => {
+  for (const removeLastBlockFirst of [true, false]) {
+    const f = paneFixture();
+    const scroller = f.scroller();
+    const first = f.calendar(scroller, { calId: 'first', last: false });
+    const last = f.calendar(scroller);
+    first._applyFullBleed();
+    assert.deepEqual([...scroller.classes].sort(), ['dn-bleed', 'dn-owns-pane']);
+    const [removed, remaining] = removeLastBlockFirst ? [last, first] : [first, last];
+    removed.destroy();
+    assert.equal(removed.el.parentElement.hasClass('dn-bleed'), false);
+    assert.equal(remaining.el.parentElement.hasClass('dn-bleed'), true);
+    assert.equal(scroller.hasClass('dn-bleed'), true);
+    assert.equal(scroller.hasClass('dn-owns-pane'), !removeLastBlockFirst);
+    remaining.destroy();
+    assert.deepEqual([...scroller.classes], []);
+  }
+});
+
+test('a pending fit cannot restore pane styles after Fill the pane is set to Nowhere', (t) => {
+  const frames = [];
+  const observers = new Set();
+  sandbox.window.requestAnimationFrame = (fn) => frames.push(fn);
+  sandbox.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe() { observers.add(this); }
+    disconnect() { observers.delete(this); }
+  };
+  t.after(() => { delete sandbox.window.requestAnimationFrame; delete sandbox.ResizeObserver; });
+  const f = paneFixture();
+  const scroller = f.scroller();
+  const renderer = f.calendar(scroller, { height: 400 });
+  assert.ok(frames.length);
+  assert.equal(observers.size, 1);
+  const [observer] = observers;
+  f.plugin.fullBleedOn = () => false;
+  renderer._applyFullBleed();
+  assert.equal(observers.size, 0);
+  observer.callback(); // A resize notification already queued before the observer disconnected.
+  while (frames.length) frames.shift()();
+  assert.deepEqual([...scroller.classes], []);
+  assert.equal(renderer.el.style.getPropertyValue('--dn-fill'), '');
+  renderer.destroy();
+});
+
 test('pane fit preserves room for the calendar and scroll access to the rest of the note', (t) => {
   sandbox.window.requestAnimationFrame = (fn) => fn();
   t.after(() => { delete sandbox.window.requestAnimationFrame; });
   const block = ['Heading', '```md-calendar', '{}', '```'].join('\n');
   function fit({ tail = '', tailHeight = 0, scrollTop = 0, above = 120, hasSectionInfo = true } = {}) {
     let height = 400;
-    let ownsPane;
+    const classes = new Set();
     const scroller = {
       style: {}, scrollTop, getBoundingClientRect: () => ({ top: 50, bottom: 850 }),
-      toggleClass(name, on) { assert.equal(name, 'dn-owns-pane'); ownsPane = on; },
+      addClass: (name) => classes.add(name),
+      removeClass: (name) => classes.delete(name),
+      toggleClass: (name, on) => on ? classes.add(name) : classes.delete(name),
     };
     const wrapper = {
       parentElement: { className: 'markdown-preview-sizer' },
@@ -47,8 +140,9 @@ test('pane fit preserves room for the calendar and scroll access to the rest of 
       },
     };
     renderer.ctx = { getSectionInfo: () => hasSectionInfo ? { text: block + '\n' + tail, lineEnd: 3 } : null };
+    renderer._bleedNodes = [scroller];
     renderer._settleFill(scroller, 0);
-    return { height, ownsPane };
+    return { height, ownsPane: classes.has('dn-owns-pane') };
   }
 
   assert.deepEqual(fit({ tail: '\n  ' }), { height: 676, ownsPane: true });
